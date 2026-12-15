@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""modelcache: browse, annotate, and delete downloaded models.
+
+Looks in every model cache listed in SOURCES below (for now Hugging Face's and
+llama.cpp's), plus any added with --dir.
+
+Usage:
+  modelcache                interactive browser (curses)
+  modelcache --list         print the table and exit
+  modelcache --dir DIR      also look in DIR (repeatable)
+
+Two layouts are understood, in any source directory:
+  - Hugging Face cache layout (models--org--name/ with blobs/, refs/,
+    snapshots/). Used by transformers, sentence-transformers, hf download, and
+    by llama.cpp's -hf downloads. Its note is NOTE.txt in the repo's folder.
+  - Loose model files (*.gguf, *.safetensors, ...) directly in the directory,
+    with sidecar files sharing the name (such as llama.cpp's .etag). Its note
+    is <file>.NOTE.txt next to it.
+The tools that own these caches ignore the note files. Deleting a model
+deletes its note too, but a copy goes to ~/.local/share/modelcache/deleted.log
+first.
+
+Keys:
+  Up/Down, j/k, PgUp/PgDn, Home/End   move
+  space        mark or unmark the current model
+  n or Enter   edit the current model's one-line note in place;
+               Enter saves, Esc cancels
+  d            delete the marked models (or the current one), after confirming
+  s            cycle the sort: size, last accessed, downloaded, name, source
+  /            filter by text in the name, source, or note (empty to clear)
+  r            rescan
+  q            quit
+
+Columns: "Accessed" is the most recent file access (Linux updates access
+times about once a day). "Downloaded" is the oldest file's modification time,
+which is when the model was first downloaded unless all of its files were
+later replaced.
+
+Needs huggingface_hub, which is in Miniforge's base environment.
+"""
+
+import argparse
+import curses
+import datetime as dt
+import locale
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+try:
+    from huggingface_hub import scan_cache_dir
+    from huggingface_hub.constants import HF_HUB_CACHE
+except ImportError:
+    sys.exit("modelcache: needs the huggingface_hub package (in Miniforge's base environment)")
+
+# Model caches to look in: (label shown in the Source column, directory).
+# Add more here; missing directories are skipped.
+SOURCES = [
+    ("hf", HF_HUB_CACHE),
+    ("llama.cpp", os.environ.get("LLAMA_CACHE") or "~/.cache/llama.cpp"),
+]
+
+MODEL_EXTS = (".gguf", ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".onnx", ".llamafile")
+NOTE_NAME = "NOTE.txt"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+DELETED_LOG = DATA_HOME / "modelcache" / "deleted.log"
+KIND = {"model": "M", "dataset": "D", "space": "S", "file": "F"}
+SORTS = [
+    ("size", lambda e: -e.size),
+    ("last accessed", lambda e: -e.accessed),
+    ("downloaded", lambda e: -e.first),
+    ("name", lambda e: e.name.lower()),
+    ("source", lambda e: (e.source, e.name.lower())),
+]
+
+
+# ----------------------------------------------------------------------------
+# Entries
+
+
+class Entry:
+    """Common parts of one deletable model."""
+
+    source = ""
+    kind = ""
+    name = ""
+    size = 0
+    accessed = 0.0
+    first = 0.0
+    note_path: Path
+
+    @property
+    def key(self):
+        return (self.source, self.kind, self.name)
+
+    def read_note(self):
+        try:
+            self.note = self.note_path.read_text(errors="replace")
+        except FileNotFoundError:
+            self.note = ""
+
+    @property
+    def note_line(self):
+        for line in self.note.splitlines():
+            if line.strip():
+                return line.strip()
+        return ""
+
+
+class RepoEntry(Entry):
+    """A repo in the Hugging Face cache layout."""
+
+    def __init__(self, source, info, repo):
+        self.source = source
+        self.info = info
+        self.repo = repo
+        self.kind = repo.repo_type
+        self.name = repo.repo_id
+        self.size = repo.size_on_disk
+        self.accessed = repo.last_accessed
+        mtimes = [f.blob_last_modified for rev in repo.revisions for f in rev.files]
+        self.first = min(mtimes) if mtimes else repo.last_modified
+        self.path = Path(repo.repo_path)
+        self.note_path = self.path / NOTE_NAME
+        self.read_note()
+
+    def details(self):
+        refs = ", ".join(sorted(self.repo.refs)) or "none"
+        return [str(self.path),
+                f"{len(self.repo.revisions)} revision(s), {self.repo.nb_files} file(s), refs: {refs}"]
+
+
+class FileEntry(Entry):
+    """A loose model file plus its sidecars (.etag, .lock, partial downloads)."""
+
+    def __init__(self, source, directory, stem, files):
+        self.source = source
+        self.kind = "file"
+        self.path = directory / stem
+        self.note_path = directory / (stem + "." + NOTE_NAME)
+        self.files = [f for f in files if f != self.note_path]
+        self.complete = self.path in self.files
+        self.name = stem if self.complete else stem + "  (incomplete download)"
+        stats = [f.stat() for f in self.files]
+        self.size = sum(s.st_blocks * 512 for s in stats)
+        self.accessed = max(s.st_atime for s in stats)
+        self.first = min(s.st_mtime for s in stats)
+        self.read_note()
+
+    def details(self):
+        extra = len(self.files) - (1 if self.complete else 0)
+        return [str(self.path), f"loose file with {extra} sidecar file(s)"]
+
+
+def model_stem(name):
+    """'x.gguf' and 'x.gguf.etag' -> 'x.gguf'; None if not a model file."""
+    lower = name.lower()
+    for ext in MODEL_EXTS:
+        i = lower.find(ext)
+        while i >= 0:
+            end = i + len(ext)
+            if end == len(name) or name[end] == ".":
+                return name[:end]
+            i = lower.find(ext, i + 1)
+    return None
+
+
+def scan_source(label, directory):
+    """Return (entries, warnings) for one cache directory."""
+    entries, warnings = [], []
+    hf = scan_cache_dir(directory)
+    entries += [RepoEntry(label, hf, r) for r in hf.repos]
+
+    groups = {}
+    for p in directory.iterdir():
+        if p.is_file() and not p.is_symlink():
+            stem = model_stem(p.name)
+            if stem:
+                groups.setdefault(stem, []).append(p)
+    loose = {str(p) for files in groups.values() for p in files}
+    for stem, files in sorted(groups.items()):
+        try:
+            entries.append(FileEntry(label, directory, stem, files))
+        except (OSError, ValueError) as e:
+            warnings.append(f"{label}: {stem}: {e}")
+
+    # Hugging Face's scanner complains about every loose file; drop those.
+    for w in hf.warnings:
+        text = str(w)
+        if not any(path in text for path in loose):
+            warnings.append(f"{label}: {text}")
+    return entries, warnings
+
+
+def scan(sources):
+    entries, warnings = [], []
+    for label, directory in sources:
+        if directory.is_dir():
+            e, w = scan_source(label, directory)
+            entries += e
+            warnings += w
+    return entries, warnings
+
+
+def delete_entries(targets):
+    """Delete entries; return the bytes freed (estimated for repos)."""
+    freed = 0
+    by_info = {}
+    for e in targets:
+        if isinstance(e, RepoEntry):
+            by_info.setdefault(id(e.info), (e.info, []))[1].append(e)
+    for info, repos in by_info.values():
+        hashes = [rev.commit_hash for e in repos for rev in e.repo.revisions]
+        if hashes:
+            strategy = info.delete_revisions(*hashes)
+            freed += strategy.expected_freed_size
+            strategy.execute()
+        for e in repos:
+            # A repo with no revisions left is only leftovers, including
+            # NOTE.txt: remove the folder.
+            snaps = e.path / "snapshots"
+            if e.path.is_dir() and not (snaps.is_dir() and any(snaps.iterdir())):
+                shutil.rmtree(e.path)
+    for e in targets:
+        if isinstance(e, FileEntry):
+            for f in e.files:
+                f.unlink(missing_ok=True)
+            e.note_path.unlink(missing_ok=True)
+            freed += e.size
+    return freed
+
+
+def estimate_freed(targets):
+    total = 0
+    by_info = {}
+    for e in targets:
+        if isinstance(e, RepoEntry):
+            by_info.setdefault(id(e.info), (e.info, []))[1].append(e)
+        else:
+            total += e.size
+    for info, repos in by_info.values():
+        hashes = [rev.commit_hash for e in repos for rev in e.repo.revisions]
+        if hashes:
+            total += info.delete_revisions(*hashes).expected_freed_size
+    return total
+
+
+# ----------------------------------------------------------------------------
+# Formatting
+
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+def ago(ts):
+    s = time.time() - ts
+    if s < 3600:
+        return f"{max(int(s // 60), 0)}m ago"
+    if s < 86400:
+        return f"{int(s // 3600)}h ago"
+    d = s / 86400
+    if d < 14:
+        return f"{int(d)}d ago"
+    if d < 60:
+        return f"{int(d // 7)}w ago"
+    if d < 730:
+        return f"{int(d // 30)}mo ago"
+    return f"{int(d // 365)}y ago"
+
+
+def date(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def log_deleted(entries):
+    DELETED_LOG.parent.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    with DELETED_LOG.open("a") as f:
+        for e in entries:
+            f.write(f"{stamp}  deleted [{e.source}] {e.kind}/{e.name}  {human(e.size)}\n")
+            for line in e.note.strip().splitlines():
+                f.write(f"    {line}\n")
+
+
+def print_list(sources):
+    entries, warnings = scan(sources)
+    entries.sort(key=SORTS[0][1])
+    namew = max([len(e.name) for e in entries] + [4])
+    srcw = max([len(e.source) for e in entries] + [6])
+    print(f"{'':2}{'Source':<{srcw}}  {'Name':<{namew}}  {'Size':>8}  {'Accessed':>9}  {'Downloaded':>10}  Note")
+    for e in entries:
+        print(f"{KIND.get(e.kind, '?')} {e.source:<{srcw}}  {e.name:<{namew}}  {human(e.size):>8}  "
+              f"{ago(e.accessed):>9}  {date(e.first):>10}  {e.note_line}")
+    print(f"\n{len(entries)} model(s), {human(sum(e.size for e in entries))}")
+    for label, directory in sources:
+        print(f"  {label}: {directory}" + ("" if directory.is_dir() else "  (not found)"))
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
+
+
+# ----------------------------------------------------------------------------
+# Interactive browser
+
+
+class NoteEditor:
+    """A one-line, ASCII-only text field drawn inside the note pane."""
+
+    def __init__(self, text):
+        self.text = " ".join(text.split())  # one line, even if the file had several
+        self.col = len(self.text)
+
+    def key(self, ch):
+        """Apply one key. Returns "save", "cancel", or None to keep editing."""
+        t, c = self.text, self.col
+        if ch in ("\n", "\r", curses.KEY_ENTER):
+            return "save"
+        if ch == "\x1b":
+            return "cancel"
+        if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            if c > 0:
+                self.text, self.col = t[: c - 1] + t[c:], c - 1
+        elif ch in (curses.KEY_DC, "\x04"):  # Delete, Ctrl-D
+            self.text = t[:c] + t[c + 1:]
+        elif ch == curses.KEY_LEFT:
+            self.col = max(c - 1, 0)
+        elif ch == curses.KEY_RIGHT:
+            self.col = min(c + 1, len(t))
+        elif ch in (curses.KEY_HOME, "\x01"):  # Home, Ctrl-A
+            self.col = 0
+        elif ch in (curses.KEY_END, "\x05"):  # End, Ctrl-E
+            self.col = len(t)
+        elif ch == "\x0b":  # Ctrl-K: delete to end
+            self.text = t[:c]
+        elif ch == "\x15":  # Ctrl-U: delete to start
+            self.text, self.col = t[c:], 0
+        elif isinstance(ch, str) and len(ch) == 1 and " " <= ch <= "~":  # printable ASCII
+            self.text, self.col = t[:c] + ch + t[c:], c + 1
+        return None
+
+    def draw(self, app, y, x, width):
+        """Draw the field at (y, x); return the cursor's (y, x)."""
+        start = max(0, self.col - width + 1)
+        app.put(y, x, self.text[start: start + width], curses.A_UNDERLINE)
+        return (y, x + self.col - start)
+
+
+class App:
+    def __init__(self, scr, sources):
+        self.scr = scr
+        self.sources = sources
+        self.sort = 0
+        self.filter = ""
+        self.marked = set()
+        self.cur = 0
+        self.top = 0
+        self.msg = ""
+        curses.curs_set(0)
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_YELLOW, -1)
+            self.mark_attr = curses.color_pair(1) | curses.A_BOLD
+        except curses.error:
+            self.mark_attr = curses.A_BOLD
+        self.rescan()
+
+    def rescan(self):
+        self.put(0, 0, "Scanning...")
+        self.scr.refresh()
+        self.all, self.warnings = scan(self.sources)
+        self.marked &= {e.key for e in self.all}
+        self.apply()
+        if self.warnings:
+            self.msg = f"{len(self.warnings)} warning(s); `modelcache --list` prints them"
+
+    def apply(self):
+        text = self.filter.lower()
+        rows = [e for e in self.all if text in f"{e.name}\n{e.source}\n{e.note}".lower()]
+        rows.sort(key=SORTS[self.sort][1])
+        self.rows = rows
+        self.cur = min(self.cur, max(len(rows) - 1, 0))
+
+    def current(self):
+        return self.rows[self.cur] if self.rows else None
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                self.scr.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
+            except curses.error:
+                pass
+
+    def draw(self, editor=None):
+        s = self.scr
+        s.erase()
+        h, w = s.getmaxyx()
+        detail_h = 7
+        list_h = max(h - detail_h - 3, 1)
+
+        total = sum(e.size for e in self.all)
+        head = f" modelcache  {len(self.all)} models, {human(total)}  sort: {SORTS[self.sort][0]}"
+        if self.filter:
+            head += f"  filter: {self.filter!r} ({len(self.rows)} shown)"
+        if self.marked:
+            msize = sum(e.size for e in self.all if e.key in self.marked)
+            head += f"  marked: {len(self.marked)} ({human(msize)})"
+        self.put(0, 0, head.ljust(w), curses.A_REVERSE)
+
+        srcw = max([len(e.source) for e in self.all] + [6])
+        fixed = 4 + srcw + 2 + 2 + 8 + 2 + 9 + 2 + 10 + 2
+        namew = max(16, min(max([len(e.name) for e in self.rows] + [4]), (w - fixed) * 55 // 100))
+        self.put(1, 0, f"{'':4}{'Source':<{srcw}}  {'Name':<{namew}}  {'Size':>8}  {'Accessed':>9}  "
+                       f"{'Downloaded':>10}  Note", curses.A_BOLD)
+
+        if self.cur < self.top:
+            self.top = self.cur
+        elif self.cur >= self.top + list_h:
+            self.top = self.cur - list_h + 1
+
+        for i in range(list_h):
+            idx = self.top + i
+            if idx >= len(self.rows):
+                break
+            e = self.rows[idx]
+            mark = "*" if e.key in self.marked else " "
+            name = e.name if len(e.name) <= namew else e.name[: namew - 1] + "…"
+            line = (f"{mark} {KIND.get(e.kind, '?')} {e.source:<{srcw}}  {name:<{namew}}  {human(e.size):>8}  "
+                    f"{ago(e.accessed):>9}  {date(e.first):>10}  {e.note_line}")
+            attr = self.mark_attr if e.key in self.marked else 0
+            if idx == self.cur:
+                attr |= curses.A_REVERSE
+                line = line.ljust(w)
+            self.put(2 + i, 0, line, attr)
+
+        if not self.rows:
+            self.put(3, 2, "Nothing matches." if self.filter else "No models found.")
+
+        y = 2 + list_h
+        self.put(y, 0, "─" * w)
+        e = self.current()
+        if e:
+            d = e.details()
+            self.put(y + 1, 1, d[0])
+            self.put(y + 2, 1, f"{d[1]}; downloaded {date(e.first)}, last accessed {date(e.accessed)}")
+            if editor:
+                cursor = editor.draw(self, y + 3, 3, max(w - 4, 1))
+            else:
+                note = e.note.strip().splitlines() or ["(no note: press n to write one)"]
+                for i, line in enumerate(note[: detail_h - 3]):
+                    self.put(y + 3 + i, 3, line)
+                if len(note) > detail_h - 3:
+                    self.put(y + detail_h - 1, 3, f"… {len(note) - (detail_h - 3)} more line(s)")
+
+        if editor:
+            help_line = f"Editing the note for {e.name}:  Enter save   Esc cancel"
+        else:
+            help_line = "space mark  n note  d delete  s sort  / filter  r rescan  q quit"
+        self.put(h - 1, 0, (self.msg or help_line).ljust(w), curses.A_REVERSE)
+        if editor and e:
+            self.scr.move(*cursor)
+        s.refresh()
+
+    def prompt(self, label, initial=""):
+        """One-line text input on the bottom row. Returns None on Escape."""
+        text = initial
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = self.scr.getmaxyx()
+                self.put(h - 1, 0, (label + text).ljust(w), curses.A_REVERSE)
+                self.scr.move(h - 1, min(len(label) + len(text), w - 2))
+                self.scr.refresh()
+                ch = self.scr.get_wch()
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    return text
+                if ch == "\x1b":
+                    return None
+                if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    text = text[:-1]
+                elif ch == "\x15":  # Ctrl-U
+                    text = ""
+                elif isinstance(ch, str) and ch.isprintable():
+                    text += ch
+        finally:
+            curses.curs_set(0)
+
+    def confirm(self, lines):
+        h, w = self.scr.getmaxyx()
+        bw = min(max(len(x) for x in lines) + 4, w - 2)
+        bh = min(len(lines) + 2, h - 2)
+        win = curses.newwin(bh, bw, max((h - bh) // 2, 0), max((w - bw) // 2, 0))
+        win.box()
+        for i, line in enumerate(lines[: bh - 2]):
+            try:
+                win.addnstr(1 + i, 2, line, bw - 4)
+            except curses.error:
+                pass
+        win.refresh()
+        ch = win.getch()
+        del win
+        return ch in (ord("y"), ord("Y"))
+
+    def edit_note(self):
+        e = self.current()
+        if not e:
+            return
+        editor = NoteEditor(e.note)
+        curses.curs_set(1)
+        try:
+            while True:
+                self.draw(editor)
+                result = editor.key(self.scr.get_wch())
+                if result:
+                    break
+        finally:
+            curses.curs_set(0)
+        if result == "cancel":
+            self.msg = "Note unchanged"
+            return
+        text = editor.text.strip()
+        if text:
+            e.note_path.write_text(text + "\n")
+        else:
+            e.note_path.unlink(missing_ok=True)
+        e.read_note()
+        self.msg = f"Saved the note for {e.name}" if e.note else f"Removed the note for {e.name}"
+
+    def delete(self):
+        targets = [e for e in self.all if e.key in self.marked]
+        if not targets and self.current():
+            targets = [self.current()]
+        if not targets:
+            return
+        freed = estimate_freed(targets)
+        lines = [f"Delete {len(targets)} model(s), freeing about {human(freed)}?", ""]
+        for e in targets[:15]:
+            lines.append(f"[{e.source}] {e.name}  ({human(e.size)})")
+            if e.note_line:
+                lines.append(f"    {e.note_line}")
+        if len(targets) > 15:
+            lines.append(f"... and {len(targets) - 15} more")
+        lines += ["", "y = delete      any other key = cancel"]
+        if not self.confirm(lines):
+            self.msg = "Cancelled"
+            return
+        log_deleted(targets)
+        freed = delete_entries(targets)
+        self.marked -= {e.key for e in targets}
+        self.rescan()
+        self.msg = f"Deleted {len(targets)} model(s), freed about {human(freed)}; notes saved to {DELETED_LOG}"
+
+    def run(self):
+        while True:
+            self.draw()
+            ch = self.scr.getch()
+            if ch != curses.KEY_RESIZE:
+                self.msg = ""
+            h, _ = self.scr.getmaxyx()
+            page = max(h - 10, 1)
+            n = len(self.rows)
+            if ch in (ord("q"), ord("Q")):
+                return
+            elif ch in (curses.KEY_UP, ord("k")):
+                self.cur = max(self.cur - 1, 0)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                self.cur = min(self.cur + 1, max(n - 1, 0))
+            elif ch == curses.KEY_PPAGE:
+                self.cur = max(self.cur - page, 0)
+            elif ch == curses.KEY_NPAGE:
+                self.cur = min(self.cur + page, max(n - 1, 0))
+            elif ch in (curses.KEY_HOME, ord("g")):
+                self.cur = 0
+            elif ch in (curses.KEY_END, ord("G")):
+                self.cur = max(n - 1, 0)
+            elif ch == ord(" ") and self.current():
+                self.marked ^= {self.current().key}
+                self.cur = min(self.cur + 1, max(n - 1, 0))
+            elif ch in (ord("n"), ord("\n"), curses.KEY_ENTER):
+                self.edit_note()
+            elif ch == ord("d"):
+                self.delete()
+            elif ch == ord("s"):
+                self.sort = (self.sort + 1) % len(SORTS)
+                self.apply()
+            elif ch == ord("/"):
+                text = self.prompt("filter: ", self.filter)
+                if text is not None:
+                    self.filter = text.strip()
+                    self.cur = 0
+                    self.apply()
+            elif ch == ord("r"):
+                self.rescan()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Browse, annotate, and delete downloaded models.",
+        epilog="Run without --list for the interactive browser; its keys are listed in the script's header.")
+    parser.add_argument("--dir", action="append", default=[], metavar="DIR",
+                        help="also look in DIR (repeatable)")
+    parser.add_argument("--list", action="store_true", help="print the table and exit")
+    args = parser.parse_args()
+
+    sources = [(label, Path(d).expanduser()) for label, d in SOURCES]
+    sources += [(Path(d).expanduser().name or d, Path(d).expanduser()) for d in args.dir]
+    seen, unique = set(), []
+    for label, d in sources:
+        r = d.resolve()
+        if r not in seen:
+            seen.add(r)
+            unique.append((label, d))
+    if not any(d.is_dir() for _, d in unique):
+        sys.exit("modelcache: none of the model directories exist: "
+                 + ", ".join(str(d) for _, d in unique))
+
+    if args.list or not sys.stdout.isatty():
+        print_list(unique)
+        return
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(lambda scr: App(scr, unique).run())
+
+
+if __name__ == "__main__":
+    main()
